@@ -31,6 +31,8 @@
 </head>
 <body>
 <h1>ÖPNV-Störungen</h1>
+<p id="status"></p>
+<div id="ergebnis"></div>
 <div id="gespeichert"></div>
 <div id="zeilen"></div>
 <div class="aktionen">
@@ -41,9 +43,7 @@
   <input id="name" placeholder="Name der Strecke, z. B. Arbeitsweg">
   <button id="speichern" type="button">Speichern</button>
 </div>
-<p id="status"></p>
-<div id="ergebnis"></div>
-
+ 
 <script>
 // ---- Einstellungen ----
 const TOLERANZ_MIN = 3;         // Verspätungen bis einschließlich dieser Minutenzahl werden ignoriert
@@ -51,16 +51,16 @@ const ZEITRAUM_MIN = 60;        // so weit in die Zukunft wird geprüft
 const AUFZUG_MELDUNGEN = false; // Aufzugsmeldungen anzeigen?
 // Meldungen mit diesen Wörtern werden auch angezeigt, wenn ihr Typ nicht "Warnung/Status" ist
 const STOER_WORTE = /ersatz|sperr|bauarbeit|ausfall|ausfäll|störung|unterbrech|umleit|verkürz|eingeschränkt|replacement|disruption|closed|construction/i;
-
+ 
 const BASE = "https://v6.bvg.transport.rest";
 const cache = new Map();
-
+ 
 async function getJson(pfad, params) {
   const antwort = await fetch(BASE + pfad + "?" + new URLSearchParams(params));
   if (!antwort.ok) throw new Error("HTTP " + antwort.status);
   return antwort.json();
 }
-
+ 
 async function haltestelle(text) {
   const key = text.toLowerCase();
   if (!cache.has(key)) {
@@ -72,11 +72,11 @@ async function haltestelle(text) {
   }
   return cache.get(key);
 }
-
+ 
 const norm = (s) => s.replace(/\s/g, "").toUpperCase();
 const zeit = (iso) => (iso || "").slice(11, 16);
 const min = (sek) => Math.round((sek || 0) / 60);
-
+ 
 // Luftlinie in km zwischen zwei Orten mit latitude/longitude (NaN, wenn Angaben fehlen)
 function km(p, q) {
   if (!p || !q) return NaN;
@@ -85,14 +85,14 @@ function km(p, q) {
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(p.latitude * r) * Math.cos(q.latitude * r) * Math.sin(dLon / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(h));
 }
-
+ 
 function el(tag, text, klasse) {
   const e = document.createElement(tag);
   if (text !== undefined) e.textContent = text;
   if (klasse) e.className = klasse;
   return e;
 }
-
+ 
 function addRow(werte = []) {
   const row = el("div", undefined, "row");
   ["Linie, z. B. S42", "Von, z. B. S+U Wedding", "Nach, z. B. S Westend"].forEach((ph, n) => {
@@ -103,7 +103,7 @@ function addRow(werte = []) {
   row.append(weg);
   document.getElementById("zeilen").append(row);
 }
-
+ 
 // Relevante Meldungen (Störungen, Ersatzverkehr, Bauarbeiten …) aus einem Objekt mit "remarks" sammeln
 function sammleMeldungen(quelle, menge) {
   for (const m of quelle.remarks ?? []) {
@@ -115,7 +115,7 @@ function sammleMeldungen(quelle, menge) {
     if (m.type === "warning" || m.type === "status" || STOER_WORTE.test(t)) menge.add(t);
   }
 }
-
+ 
 async function tripInfo(d) {
   try {
     const t = await getJson("/trips/" + encodeURIComponent(d.tripId), {
@@ -124,7 +124,7 @@ async function tripInfo(d) {
     return t.trip ?? t;
   } catch { return null; }
 }
-
+ 
 async function pruefeAbschnitt(linie, von, nach) {
   const [a, b] = await Promise.all([haltestelle(von), haltestelle(nach)]);
   const [dep, arr] = await Promise.all([
@@ -136,7 +136,7 @@ async function pruefeAbschnitt(linie, von, nach) {
   const fahrten = deps
     .map((d) => ({ d, an: ankuenfte.get(d.tripId) }))
     .filter(({ d, an }) => an && new Date(an.when || an.plannedWhen) > new Date(d.when || d.plannedWhen));
-
+ 
   const probleme = [];
   const texte = new Set();
   const roh = {
@@ -146,14 +146,14 @@ async function pruefeAbschnitt(linie, von, nach) {
     })),
     trips: [],
   };
-
+ 
   // Ersatzverkehr erkennen: Linie "S/U", aber Fahrzeugart Bus oder "Ersatz" in der Richtung
   const ersatz = deps.filter((d) => /^[SU]/i.test(linie) && (d.line?.mode === "bus" || /ersatz/i.test(d.direction ?? "")));
   if (ersatz.length) {
     const richtungen = [...new Set(ersatz.map((d) => d.direction ?? "?"))].join("; ");
     probleme.push(["out", "Ersatzverkehr mit Bussen (Richtung: " + richtungen + ")"]);
   }
-
+ 
   if (!deps.length) {
     probleme.push(["out", "Keine Abfahrten der Linie " + linie + " in den nächsten " + ZEITRAUM_MIN + " Minuten – Betrieb unterbrochen oder Linie hält dort nicht."]);
   } else if (!fahrten.length) {
@@ -179,7 +179,7 @@ async function pruefeAbschnitt(linie, von, nach) {
         stopovers: halte.slice(0, 40).map((s) => ({ name: s.stop?.name, cancelled: s.cancelled, plannedArrival: s.plannedArrival, arrival: s.arrival })),
       });
     }
-
+ 
     const passend = analysen.filter((x) => x.richtig);
     if (analysen.length && !passend.length) {
       probleme.push(["out", "Keine Fahrt in Richtung „" + b.name + "“ (es fahren nur Züge der Gegenrichtung: " + analysen.map((x) => x.d.direction).join("; ") + ")."]);
@@ -198,19 +198,19 @@ async function pruefeAbschnitt(linie, von, nach) {
       sammleMeldungen(t, texte);
     }
   }
-
+ 
   for (const { d, an } of fahrten) {
     const wo = zeit(d.when || d.plannedWhen) + " Uhr (Ri. " + (d.direction ?? "?") + ")";
     const m = Math.max(min(d.delay), min(an.delay));
     if (d.cancelled || an.cancelled) probleme.push(["out", "Ausfall: " + wo]);
     else if (m > TOLERANZ_MIN) probleme.push(["late", "+" + m + " min: " + wo]);
   }
-
+ 
   for (const q of fahrten.length ? fahrten.flatMap(({ d, an }) => [d, an]) : deps) sammleMeldungen(q, texte);
   texte.forEach((t) => probleme.push(["late", "Meldung: " + t]));
   return { titel: linie + " · " + a.name + " → " + b.name, probleme, roh };
 }
-
+ 
 function zeige({ titel, probleme, roh }) {
   const sec = el("section");
   sec.append(el("h2", titel));
@@ -225,14 +225,14 @@ function zeige({ titel, probleme, roh }) {
   }
   return sec;
 }
-
+ 
 async function pruefen() {
   const status = document.getElementById("status");
   const ergebnis = document.getElementById("ergebnis");
   ergebnis.replaceChildren();
   const abschnitte = formularAbschnitte();
   if (!abschnitte.length) { status.textContent = "Bitte mindestens einen vollständigen Abschnitt eingeben."; return; }
-
+ 
   status.textContent = "Lade …";
   for (const [linie, von, nach] of abschnitte) {
     try {
@@ -246,11 +246,11 @@ async function pruefen() {
   }
   status.textContent = "Stand: " + new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + " Uhr";
 }
-
+ 
 // ---- Gespeicherte Strecken (localStorage im Browser) ----
 const AUTO_PRUEFEN = true; // Favorit beim Start laden und direkt prüfen
 const SPEICHER_KEY = "oepnv_strecken";
-
+ 
 function ladeSpeicher() {
   try {
     const s = JSON.parse(localStorage.getItem(SPEICHER_KEY));
@@ -258,24 +258,24 @@ function ladeSpeicher() {
   } catch { /* leer oder nicht lesbar */ }
   return { strecken: [], favorit: null };
 }
-
+ 
 function schreibeSpeicher(s) {
   try { localStorage.setItem(SPEICHER_KEY, JSON.stringify(s)); }
   catch { document.getElementById("status").textContent = "Speichern im Browser nicht möglich."; }
 }
-
+ 
 function formularAbschnitte() {
   return [...document.querySelectorAll("#zeilen .row")]
     .map((row) => [...row.querySelectorAll("input")].map((i) => i.value.trim()))
     .filter(([l, v, n]) => l && v && n);
 }
-
+ 
 function ladeStrecke(strecke) {
   document.getElementById("zeilen").replaceChildren();
   strecke.abschnitte.forEach((w) => addRow(w));
   document.getElementById("name").value = strecke.name;
 }
-
+ 
 function zeigeGespeicherte() {
   const box = document.getElementById("gespeichert");
   box.replaceChildren();
@@ -311,7 +311,7 @@ function zeigeGespeicherte() {
   }
   box.append(ul);
 }
-
+ 
 function speichereStrecke() {
   const status = document.getElementById("status");
   const name = document.getElementById("name").value.trim();
@@ -327,7 +327,7 @@ function speichereStrecke() {
   status.textContent = "Strecke „" + name + "“ gespeichert.";
   zeigeGespeicherte();
 }
-
+ 
 document.getElementById("plus").onclick = () => addRow();
 document.getElementById("pruefen").onclick = pruefen;
 document.getElementById("speichern").onclick = speichereStrecke;
@@ -335,9 +335,10 @@ zeigeGespeicherte();
 const start = ladeSpeicher();
 const favorit = start.strecken.find((e) => e.name === start.favorit);
 if (favorit) { ladeStrecke(favorit); if (AUTO_PRUEFEN) pruefen(); } else addRow();
-
+ 
 // ---- PWA: Service Worker registrieren (funktioniert nur über https:// oder localhost) ----
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 </script>
 </body>
 </html>
+ 
