@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b3d91">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>ÖPNV-Störungen</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 44rem; margin: 0 auto; padding: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
+  input, button { font: inherit; padding: .5rem; }
+  .row input:nth-child(1) { flex: 0 0 5rem; }
+  .row input:nth-child(2), .row input:nth-child(3) { flex: 1 1 10rem; }
+  .aktionen { display: flex; gap: .5rem; margin: .8rem 0 1rem; }
+  section { border: 1px solid #8886; border-radius: .5rem; padding: .6rem .9rem; margin-bottom: 1rem; }
+  h2 { font-size: 1.05rem; margin: 0 0 .3rem; }
+  ul { margin: .3rem 0 0; padding-left: 1.2rem; }
+  details { margin-top: .6rem; font-size: .85rem; }
+  pre { overflow-x: auto; font-size: .75rem; background: #8882; padding: .5rem; border-radius: .3rem; }
+  ul.liste { list-style: none; padding: 0; margin: .3rem 0 1rem; }
+  ul.liste li { display: flex; gap: .3rem; margin-bottom: .3rem; }
+  ul.liste button.laden { flex: 1; text-align: left; }
+  .speicherzeile { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+  .speicherzeile input { flex: 1 1 12rem; }
+  .ok { color: #1a8a3a; } .late { color: #c77700; } .out { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>ÖPNV-Störungen</h1>
+<div id="gespeichert"></div>
+<div id="zeilen"></div>
+<div class="aktionen">
+  <button id="plus" type="button">+ Abschnitt</button>
+  <button id="pruefen" type="button">Prüfen</button>
+</div>
+<div class="speicherzeile">
+  <input id="name" placeholder="Name der Strecke, z. B. Arbeitsweg">
+  <button id="speichern" type="button">Speichern</button>
+</div>
+<p id="status"></p>
+<div id="ergebnis"></div>
+
+<script>
+// ---- Einstellungen ----
+const TOLERANZ_MIN = 3;         // Verspätungen bis einschließlich dieser Minutenzahl werden ignoriert
+const ZEITRAUM_MIN = 60;        // so weit in die Zukunft wird geprüft
+const AUFZUG_MELDUNGEN = false; // Aufzugsmeldungen anzeigen?
+// Meldungen mit diesen Wörtern werden auch angezeigt, wenn ihr Typ nicht "Warnung/Status" ist
+const STOER_WORTE = /ersatz|sperr|bauarbeit|ausfall|ausfäll|störung|unterbrech|umleit|verkürz|eingeschränkt|replacement|disruption|closed|construction/i;
+
+const BASE = "https://v6.bvg.transport.rest";
+const cache = new Map();
+
+async function getJson(pfad, params) {
+  const antwort = await fetch(BASE + pfad + "?" + new URLSearchParams(params));
+  if (!antwort.ok) throw new Error("HTTP " + antwort.status);
+  return antwort.json();
+}
+
+async function haltestelle(text) {
+  const key = text.toLowerCase();
+  if (!cache.has(key)) {
+    const t = await getJson("/locations", {
+      query: text, results: 1, stops: "true", addresses: "false", poi: "false",
+    });
+    if (!t.length) throw new Error("Keine Haltestelle gefunden für „" + text + "“.");
+    cache.set(key, t[0]);
+  }
+  return cache.get(key);
+}
+
+const norm = (s) => s.replace(/\s/g, "").toUpperCase();
+const zeit = (iso) => (iso || "").slice(11, 16);
+const min = (sek) => Math.round((sek || 0) / 60);
+
+// Luftlinie in km zwischen zwei Orten mit latitude/longitude (NaN, wenn Angaben fehlen)
+function km(p, q) {
+  if (!p || !q) return NaN;
+  const r = Math.PI / 180;
+  const dLat = (q.latitude - p.latitude) * r, dLon = (q.longitude - p.longitude) * r;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(p.latitude * r) * Math.cos(q.latitude * r) * Math.sin(dLon / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+function el(tag, text, klasse) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (klasse) e.className = klasse;
+  return e;
+}
+
+function addRow(werte = []) {
+  const row = el("div", undefined, "row");
+  ["Linie, z. B. S42", "Von, z. B. S+U Wedding", "Nach, z. B. S Westend"].forEach((ph, n) => {
+    const i = el("input"); i.placeholder = ph; i.value = werte[n] ?? ""; row.append(i);
+  });
+  const weg = el("button", "✕"); weg.type = "button"; weg.title = "Abschnitt entfernen";
+  weg.onclick = () => row.remove();
+  row.append(weg);
+  document.getElementById("zeilen").append(row);
+}
+
+// Relevante Meldungen (Störungen, Ersatzverkehr, Bauarbeiten …) aus einem Objekt mit "remarks" sammeln
+function sammleMeldungen(quelle, menge) {
+  for (const m of quelle.remarks ?? []) {
+    const kopf = (m.summary || "").trim();
+    const text = (m.text || "").trim();
+    const t = kopf && text && kopf !== text ? kopf + ": " + text : kopf || text;
+    if (!t) continue;
+    if (!AUFZUG_MELDUNGEN && /elevator|aufzug|fahrstuhl/i.test(t)) continue;
+    if (m.type === "warning" || m.type === "status" || STOER_WORTE.test(t)) menge.add(t);
+  }
+}
+
+async function tripInfo(d) {
+  try {
+    const t = await getJson("/trips/" + encodeURIComponent(d.tripId), {
+      stopovers: "true", remarks: "true", language: "de",
+    });
+    return t.trip ?? t;
+  } catch { return null; }
+}
+
+async function pruefeAbschnitt(linie, von, nach) {
+  const [a, b] = await Promise.all([haltestelle(von), haltestelle(nach)]);
+  const [dep, arr] = await Promise.all([
+    getJson("/stops/" + a.id + "/departures", { duration: ZEITRAUM_MIN, results: 60, remarks: "true", language: "de" }),
+    getJson("/stops/" + b.id + "/arrivals", { duration: ZEITRAUM_MIN + 60, results: 120, remarks: "true", language: "de" }),
+  ]);
+  const deps = (dep.departures ?? dep).filter((d) => norm(d.line?.name ?? "") === norm(linie));
+  const ankuenfte = new Map((arr.arrivals ?? arr).map((x) => [x.tripId, x]));
+  const fahrten = deps
+    .map((d) => ({ d, an: ankuenfte.get(d.tripId) }))
+    .filter(({ d, an }) => an && new Date(an.when || an.plannedWhen) > new Date(d.when || d.plannedWhen));
+
+  const probleme = [];
+  const texte = new Set();
+  const roh = {
+    departures: deps.slice(0, 3).map((d) => ({
+      direction: d.direction, cancelled: d.cancelled, delay: d.delay,
+      line: { name: d.line?.name, mode: d.line?.mode, product: d.line?.product }, remarks: d.remarks,
+    })),
+    trips: [],
+  };
+
+  // Ersatzverkehr erkennen: Linie "S/U", aber Fahrzeugart Bus oder "Ersatz" in der Richtung
+  const ersatz = deps.filter((d) => /^[SU]/i.test(linie) && (d.line?.mode === "bus" || /ersatz/i.test(d.direction ?? "")));
+  if (ersatz.length) {
+    const richtungen = [...new Set(ersatz.map((d) => d.direction ?? "?"))].join("; ");
+    probleme.push(["out", "Ersatzverkehr mit Bussen (Richtung: " + richtungen + ")"]);
+  }
+
+  if (!deps.length) {
+    probleme.push(["out", "Keine Abfahrten der Linie " + linie + " in den nächsten " + ZEITRAUM_MIN + " Minuten – Betrieb unterbrochen oder Linie hält dort nicht."]);
+  } else if (!fahrten.length) {
+    probleme.push(["out", "Keine Fahrt der Linie erreicht „" + b.name + "“."]);
+    // Richtung bestimmen: Fahrten, deren Halte nach "von" deutlich näher an "nach" heranführen, fahren in Zielrichtung
+    const distVN = km(a.location, b.location);
+    const analysen = [];
+    const gesehen = new Set();
+    for (const d of deps) {
+      if (gesehen.size >= 4) break;
+      if (gesehen.has(d.direction)) continue;
+      gesehen.add(d.direction);
+      const t = await tripInfo(d);
+      if (!t) continue;
+      const halte = t.stopovers ?? [];
+      const iVon = halte.findIndex((s) => s.stop?.id === a.id || s.stop?.station?.id === a.id || s.stop?.name === a.name);
+      const abstaende = halte.slice(iVon + 1).map((s) => km(s.stop?.location, b.location)).filter((x) => !Number.isNaN(x));
+      const naechster = abstaende.length ? Math.min(...abstaende) : NaN;
+      const richtig = Number.isNaN(naechster) || Number.isNaN(distVN) ? true : naechster < 0.8 * distVN;
+      analysen.push({ d, t, halte, richtig });
+      roh.trips.push({
+        direction: d.direction, inZielrichtung: richtig, naechsterAbstandKm: naechster, remarks: t.remarks,
+        stopovers: halte.slice(0, 40).map((s) => ({ name: s.stop?.name, cancelled: s.cancelled, plannedArrival: s.plannedArrival, arrival: s.arrival })),
+      });
+    }
+
+    const passend = analysen.filter((x) => x.richtig);
+    if (analysen.length && !passend.length) {
+      probleme.push(["out", "Keine Fahrt in Richtung „" + b.name + "“ (es fahren nur Züge der Gegenrichtung: " + analysen.map((x) => x.d.direction).join("; ") + ")."]);
+    }
+    // Nur Fahrten in Zielrichtung auswerten: wo endet die Fahrt, welche Halte entfallen?
+    for (const { d, t, halte } of passend) {
+      const wo = "Ri. " + (d.direction ?? "?");
+      const ziel = halte.find((s) => s.stop?.id === b.id || s.stop?.station?.id === b.id || s.stop?.name === b.name);
+      if (halte.length && !ziel) {
+        probleme.push(["out", wo + ": Fahrt endet vorzeitig und führt nicht bis „" + b.name + "“ (letzter Halt: " + (halte.at(-1).stop?.name ?? "?") + ")"]);
+      } else if (ziel?.cancelled) {
+        probleme.push(["out", wo + ": Halt „" + b.name + "“ entfällt"]);
+      }
+      const gestrichen = halte.filter((s) => s.cancelled).map((s) => s.stop?.name ?? "?");
+      if (gestrichen.length) probleme.push(["out", wo + ": entfallende Halte: " + gestrichen.slice(0, 8).join(", ") + (gestrichen.length > 8 ? " …" : "")]);
+      sammleMeldungen(t, texte);
+    }
+  }
+
+  for (const { d, an } of fahrten) {
+    const wo = zeit(d.when || d.plannedWhen) + " Uhr (Ri. " + (d.direction ?? "?") + ")";
+    const m = Math.max(min(d.delay), min(an.delay));
+    if (d.cancelled || an.cancelled) probleme.push(["out", "Ausfall: " + wo]);
+    else if (m > TOLERANZ_MIN) probleme.push(["late", "+" + m + " min: " + wo]);
+  }
+
+  for (const q of fahrten.length ? fahrten.flatMap(({ d, an }) => [d, an]) : deps) sammleMeldungen(q, texte);
+  texte.forEach((t) => probleme.push(["late", "Meldung: " + t]));
+  return { titel: linie + " · " + a.name + " → " + b.name, probleme, roh };
+}
+
+function zeige({ titel, probleme, roh }) {
+  const sec = el("section");
+  sec.append(el("h2", titel));
+  if (!probleme.length) { sec.append(el("div", "Keine Störungen", "ok")); return sec; }
+  const ul = el("ul");
+  probleme.forEach(([klasse, text]) => ul.append(el("li", text, klasse)));
+  sec.append(ul);
+  if (roh) {
+    const d = el("details");
+    d.append(el("summary", "Rohdaten der API"), el("pre", JSON.stringify(roh, null, 1)));
+    sec.append(d);
+  }
+  return sec;
+}
+
+async function pruefen() {
+  const status = document.getElementById("status");
+  const ergebnis = document.getElementById("ergebnis");
+  ergebnis.replaceChildren();
+  const abschnitte = formularAbschnitte();
+  if (!abschnitte.length) { status.textContent = "Bitte mindestens einen vollständigen Abschnitt eingeben."; return; }
+
+  status.textContent = "Lade …";
+  for (const [linie, von, nach] of abschnitte) {
+    try {
+      ergebnis.append(zeige(await pruefeAbschnitt(linie, von, nach)));
+    } catch (err) {
+      ergebnis.append(zeige({
+        titel: linie + " · " + von + " → " + nach,
+        probleme: [["out", "Fehler: " + err.message + " (bei „Failed to fetch“ Konsole mit F12 prüfen)"]],
+      }));
+    }
+  }
+  status.textContent = "Stand: " + new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + " Uhr";
+}
+
+// ---- Gespeicherte Strecken (localStorage im Browser) ----
+const AUTO_PRUEFEN = true; // Favorit beim Start laden und direkt prüfen
+const SPEICHER_KEY = "oepnv_strecken";
+
+function ladeSpeicher() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SPEICHER_KEY));
+    if (s && Array.isArray(s.strecken)) return s;
+  } catch { /* leer oder nicht lesbar */ }
+  return { strecken: [], favorit: null };
+}
+
+function schreibeSpeicher(s) {
+  try { localStorage.setItem(SPEICHER_KEY, JSON.stringify(s)); }
+  catch { document.getElementById("status").textContent = "Speichern im Browser nicht möglich."; }
+}
+
+function formularAbschnitte() {
+  return [...document.querySelectorAll("#zeilen .row")]
+    .map((row) => [...row.querySelectorAll("input")].map((i) => i.value.trim()))
+    .filter(([l, v, n]) => l && v && n);
+}
+
+function ladeStrecke(strecke) {
+  document.getElementById("zeilen").replaceChildren();
+  strecke.abschnitte.forEach((w) => addRow(w));
+  document.getElementById("name").value = strecke.name;
+}
+
+function zeigeGespeicherte() {
+  const box = document.getElementById("gespeichert");
+  box.replaceChildren();
+  const s = ladeSpeicher();
+  if (!s.strecken.length) return;
+  box.append(el("h2", "Gespeicherte Strecken"));
+  const ul = el("ul", undefined, "liste");
+  for (const st of s.strecken) {
+    const istFav = s.favorit === st.name;
+    const laden = el("button", (istFav ? "★ " : "") + st.name, "laden");
+    laden.type = "button";
+    laden.onclick = () => { ladeStrecke(st); pruefen(); };
+    const fav = el("button", istFav ? "★" : "☆");
+    fav.type = "button";
+    fav.title = istFav ? "Favorit entfernen" : "Als Favorit setzen (wird beim Start geladen)";
+    fav.onclick = () => {
+      const x = ladeSpeicher();
+      x.favorit = x.favorit === st.name ? null : st.name;
+      schreibeSpeicher(x); zeigeGespeicherte();
+    };
+    const weg = el("button", "🗑");
+    weg.type = "button"; weg.title = "Strecke löschen";
+    weg.onclick = () => {
+      if (!confirm("Strecke „" + st.name + "“ löschen?")) return;
+      const x = ladeSpeicher();
+      x.strecken = x.strecken.filter((e) => e.name !== st.name);
+      if (x.favorit === st.name) x.favorit = null;
+      schreibeSpeicher(x); zeigeGespeicherte();
+    };
+    const li = el("li");
+    li.append(laden, fav, weg);
+    ul.append(li);
+  }
+  box.append(ul);
+}
+
+function speichereStrecke() {
+  const status = document.getElementById("status");
+  const name = document.getElementById("name").value.trim();
+  const abschnitte = formularAbschnitte();
+  if (!name) { status.textContent = "Bitte einen Namen für die Strecke eingeben."; return; }
+  if (!abschnitte.length) { status.textContent = "Bitte mindestens einen vollständigen Abschnitt eingeben."; return; }
+  const s = ladeSpeicher();
+  const i = s.strecken.findIndex((e) => e.name === name);
+  if (i >= 0 && !confirm("Strecke „" + name + "“ existiert schon. Überschreiben?")) return;
+  const eintrag = { name, abschnitte };
+  if (i >= 0) s.strecken[i] = eintrag; else s.strecken.push(eintrag);
+  schreibeSpeicher(s);
+  status.textContent = "Strecke „" + name + "“ gespeichert.";
+  zeigeGespeicherte();
+}
+
+document.getElementById("plus").onclick = () => addRow();
+document.getElementById("pruefen").onclick = pruefen;
+document.getElementById("speichern").onclick = speichereStrecke;
+zeigeGespeicherte();
+const start = ladeSpeicher();
+const favorit = start.strecken.find((e) => e.name === start.favorit);
+if (favorit) { ladeStrecke(favorit); if (AUTO_PRUEFEN) pruefen(); } else addRow();
+
+// ---- PWA: Service Worker registrieren (funktioniert nur über https:// oder localhost) ----
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
