@@ -1,6 +1,6 @@
 // Bei jeder Änderung an den App-Dateien die Versionsnummer erhöhen (v1 -> v2 …),
 // dann wird der alte Cache beim nächsten Start gelöscht.
-const CACHE = "oepnv-v1";
+const CACHE = "oepnv-v2";
 const DATEIEN = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
